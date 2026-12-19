@@ -1,0 +1,31 @@
+{
+  "firestore": {
+    "database": "(default)",
+    "location": "asia-south1",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "studygrid-d9b81",
+          "appId": "1:456030351329:android:a092f31894e774dab66ca0",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "studygrid-d9b81",
+          "configurations": {
+            "android": "1:456030351329:android:a092f31894e774dab66ca0",
+            "windows": "1:456030351329:web:56e19cd6777db7d7b66ca0"
+          }
+        }
+      }
+    }
+  }
+}

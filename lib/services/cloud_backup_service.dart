@@ -1,0 +1,574 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as path;
+
+import '../data/local_file_store.dart';
+import '../data/study_repository.dart';
+
+typedef BackupProgressCallback = void Function(double progress, String message);
+
+class CloudBackupInfo {
+  const CloudBackupInfo({required this.id, required this.createdAt});
+
+  final String id;
+  final DateTime createdAt;
+}
+
+class CloudBackupService {
+  CloudBackupService({
+    FirebaseFirestore? firestore,
+    FirebaseStorage? storage,
+    LocalFileStore fileStore = const LocalFileStore(),
+  }) : _firestore = firestore ?? FirebaseFirestore.instance,
+       _storage = storage ?? FirebaseStorage.instance,
+       _fileStore = fileStore;
+
+  static const _maxFirestoreDocumentBytes = 950 * 1024;
+  final FirebaseFirestore _firestore;
+  final FirebaseStorage _storage;
+  final LocalFileStore _fileStore;
+
+  Future<DateTime?> getLastBackupAt(String uid) async {
+    final user = await _firestore.collection('users').doc(uid).get();
+    final value = user.data()?['lastBackupAt'];
+    if (value is Timestamp) return value.toDate();
+    return null;
+  }
+
+  Future<List<CloudBackupInfo>> listBackups(String uid) async {
+    final result = await _firestore
+        .collection('users')
+        .doc(uid)
+        .collection('backups')
+        .orderBy('createdAt', descending: true)
+        .get();
+    return result.docs
+        .where((document) => document.data()['status'] == 'complete')
+        .map((document) {
+          final createdAt = document.data()['createdAt'];
+          if (createdAt is! Timestamp) {
+            throw FormatException(
+              'Backup ${document.id} has no valid creation timestamp.',
+            );
+          }
+          return CloudBackupInfo(
+            id: document.id,
+            createdAt: createdAt.toDate(),
+          );
+        })
+        .toList();
+  }
+
+  Future<DateTime> createBackup({
+    required String uid,
+    required Map<String, List<Map<String, dynamic>>> snapshot,
+    required BackupProgressCallback onProgress,
+  }) async {
+    final now = DateTime.now().toUtc();
+    final backup = _firestore
+        .collection('users')
+        .doc(uid)
+        .collection('backups')
+        .doc();
+    final records = _copySnapshot(snapshot);
+    final media = _collectMedia(uid, backup.id, records);
+    for (final item in media) {
+      final file = File(item.localPath);
+      if (!await file.exists()) {
+        throw FileSystemException(
+          'A local attachment is missing; the backup was not completed.',
+          item.localPath,
+        );
+      }
+      item.sizeBytes = await file.length();
+      item.destination['cloudFile'] = {
+        'storagePath': item.storagePath,
+        'fileName': item.fileName,
+        'sizeBytes': item.sizeBytes,
+        'contentType': _contentType(item.fileName),
+      };
+      if (item.kind == 'materials') {
+        item.destination['filePath'] = '';
+      } else {
+        item.destination['localPath'] = '';
+      }
+    }
+    final documents = _buildBackupDocuments(records);
+    final recordCount = records.values.fold<int>(
+      0,
+      (recordTotal, items) => recordTotal + items.length,
+    );
+    final totalSteps = media.length + documents.length + 2;
+    var completedSteps = 0;
+    void report(String message, [double fraction = 0]) {
+      onProgress(
+        ((completedSteps + fraction) / totalSteps).clamp(0, 1).toDouble(),
+        message,
+      );
+    }
+
+    await backup.set({
+      'createdAt': Timestamp.fromDate(now),
+      'status': 'uploading',
+      'recordCount': recordCount,
+      'mediaCount': media.length,
+      'documentCount': documents.length,
+    });
+    completedSteps++;
+
+    try {
+      for (final item in media) {
+        final file = File(item.localPath);
+        final task = _storage
+            .ref(item.storagePath)
+            .putFile(
+              file,
+              SettableMetadata(contentType: _contentType(item.fileName)),
+            );
+        await for (final event in task.snapshotEvents) {
+          final fraction = event.totalBytes == 0
+              ? 0.0
+              : event.bytesTransferred / event.totalBytes;
+          report('Uploading ${item.fileName}…', fraction);
+        }
+        await task;
+        completedSteps++;
+        report('Uploaded ${item.fileName}.');
+      }
+
+      for (final document in documents) {
+        await backup
+            .collection(document.collection)
+            .doc(document.id)
+            .set(document.data);
+        completedSteps++;
+        report('Saving backup data…');
+      }
+
+      final completedAt = DateTime.now().toUtc();
+      final completionBatch = _firestore.batch()
+        ..update(backup, {
+          'status': 'complete',
+          'completedAt': Timestamp.fromDate(completedAt),
+        })
+        ..set(_firestore.collection('users').doc(uid), {
+          'lastBackupAt': Timestamp.fromDate(completedAt),
+        }, SetOptions(merge: true));
+      await completionBatch.commit();
+      completedSteps++;
+      onProgress(1, 'Backup complete.');
+      return completedAt;
+    } catch (error, stackTrace) {
+      try {
+        await backup.update({'status': 'failed'});
+      } catch (statusError, statusStackTrace) {
+        debugPrint(
+          'Could not mark backup ${backup.id} as failed: $statusError\n'
+          '$statusStackTrace',
+        );
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+  }
+
+  Future<Map<String, List<Map<String, dynamic>>>> restoreBackup({
+    required String uid,
+    required String backupId,
+    required BackupProgressCallback onProgress,
+  }) async {
+    final backup = _firestore
+        .collection('users')
+        .doc(uid)
+        .collection('backups')
+        .doc(backupId);
+    final metadata = await backup.get();
+    if (!metadata.exists || metadata.data()?['status'] != 'complete') {
+      throw StateError('This cloud backup is missing or incomplete.');
+    }
+
+    final result = await backup.collection('records').get();
+    final chunks = await backup.collection('chunks').get();
+    final chunksByRecordKey =
+        <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+    for (final chunk in chunks.docs) {
+      final key = chunk.data()['recordKey'];
+      if (key is! String) {
+        throw FormatException('Backup chunk ${chunk.id} has no record key.');
+      }
+      chunksByRecordKey.putIfAbsent(key, () => []).add(chunk);
+    }
+    final snapshot = <String, List<Map<String, dynamic>>>{
+      for (final kind in StudyRepository.kinds) kind: <Map<String, dynamic>>[],
+    };
+    for (final document in result.docs) {
+      final value = document.data();
+      final kind = value['kind'];
+      if (kind is! String || !snapshot.containsKey(kind)) {
+        throw FormatException('Backup record ${document.id} is invalid.');
+      }
+      Map<String, dynamic> record;
+      if (value['chunked'] == true) {
+        final key = value['recordKey'];
+        final count = value['chunkCount'];
+        if (key is! String || count is! int) {
+          throw FormatException('Backup record ${document.id} is invalid.');
+        }
+        final parts = chunksByRecordKey.remove(key) ?? [];
+        parts.sort(
+          (a, b) =>
+              (a.data()['index'] as int).compareTo(b.data()['index'] as int),
+        );
+        if (parts.length != count) {
+          throw FormatException('Backup record ${document.id} is incomplete.');
+        }
+        final payload = StringBuffer();
+        for (final part in parts) {
+          final value = part.data()['payload'];
+          if (value is! String) {
+            throw FormatException('Backup chunk ${part.id} is invalid.');
+          }
+          payload.write(value);
+        }
+        final decoded = jsonDecode(payload.toString());
+        if (decoded is! Map) {
+          throw FormatException('Backup record ${document.id} is invalid.');
+        }
+        record = Map<String, dynamic>.from(decoded);
+      } else {
+        final data = value['data'];
+        if (data is! Map) {
+          throw FormatException('Backup record ${document.id} is invalid.');
+        }
+        record = Map<String, dynamic>.from(data);
+      }
+      if (record['id']?.toString() != value['recordId']?.toString()) {
+        throw FormatException(
+          'Backup record ${document.id} has a mismatched ID.',
+        );
+      }
+      snapshot[kind]!.add(record);
+    }
+    if (chunksByRecordKey.isNotEmpty) {
+      throw const FormatException(
+        'The backup contains unreferenced data chunks.',
+      );
+    }
+
+    final media = _collectRestoreMedia(snapshot);
+    final totalSteps = media.length + result.docs.length + chunks.docs.length;
+    var completedSteps = 0;
+    for (final item in media) {
+      final storagePath = item.metadata['storagePath'];
+      if (storagePath is! String ||
+          !storagePath.startsWith('users/$uid/files/')) {
+        throw FormatException(
+          'Backup media for ${item.fileName} has an invalid storage path.',
+        );
+      }
+      final destination = item.kind == 'materials'
+          ? await _fileStore.createMaterialDestination(item.fileName)
+          : await _fileStore.createImageDestination(item.fileName);
+      final task = _storage.ref(storagePath).writeToFile(destination);
+      await for (final event in task.snapshotEvents) {
+        final fraction = event.totalBytes == 0
+            ? 0.0
+            : event.bytesTransferred / event.totalBytes;
+        onProgress(
+          ((completedSteps + fraction) / totalSteps).clamp(0, 1).toDouble(),
+          'Downloading ${item.fileName}…',
+        );
+      }
+      await task;
+      if (item.kind == 'materials') {
+        item.record['filePath'] = destination.path;
+        item.record.remove('cloudFile');
+      } else {
+        item.record['localPath'] = destination.path;
+        item.record.remove('cloudFile');
+      }
+      completedSteps++;
+    }
+
+    for (final kind in StudyRepository.kinds) {
+      for (var index = 0; index < snapshot[kind]!.length; index++) {
+        completedSteps++;
+        onProgress(
+          totalSteps == 0 ? 1 : completedSteps / totalSteps,
+          'Preparing $kind…',
+        );
+      }
+    }
+    for (var index = 0; index < chunks.docs.length; index++) {
+      completedSteps++;
+      onProgress(
+        totalSteps == 0 ? 1 : completedSteps / totalSteps,
+        'Preparing backup data…',
+      );
+    }
+    return snapshot;
+  }
+
+  Map<String, List<Map<String, dynamic>>> _copySnapshot(
+    Map<String, List<Map<String, dynamic>>> source,
+  ) {
+    final copied = <String, List<Map<String, dynamic>>>{};
+    for (final kind in StudyRepository.kinds) {
+      final records = source[kind];
+      if (records == null) {
+        throw FormatException('Cannot back up without "$kind" records.');
+      }
+      copied[kind] = records
+          .map((record) => Map<String, dynamic>.from(record))
+          .toList();
+    }
+    return copied;
+  }
+
+  List<_BackupDocument> _buildBackupDocuments(
+    Map<String, List<Map<String, dynamic>>> records,
+  ) {
+    final documents = <_BackupDocument>[];
+    for (final entry in records.entries) {
+      for (final record in entry.value) {
+        final recordId = record['id']?.toString() ?? '';
+        if (recordId.isEmpty) {
+          throw FormatException('A "${entry.key}" record has no ID.');
+        }
+        final recordKey = '${entry.key}_${Uri.encodeComponent(recordId)}';
+        final data = {'kind': entry.key, 'recordId': recordId, 'data': record};
+        if (utf8.encode(jsonEncode(data)).length <=
+            _maxFirestoreDocumentBytes) {
+          documents.add(
+            _BackupDocument(collection: 'records', id: recordKey, data: data),
+          );
+          continue;
+        }
+
+        final parts = _splitPayload(jsonEncode(record));
+        documents.add(
+          _BackupDocument(
+            collection: 'records',
+            id: recordKey,
+            data: {
+              'kind': entry.key,
+              'recordId': recordId,
+              'recordKey': recordKey,
+              'chunked': true,
+              'chunkCount': parts.length,
+            },
+          ),
+        );
+        for (var index = 0; index < parts.length; index++) {
+          documents.add(
+            _BackupDocument(
+              collection: 'chunks',
+              id: '${recordKey}__${index.toString().padLeft(6, '0')}',
+              data: {
+                'recordKey': recordKey,
+                'index': index,
+                'payload': parts[index],
+              },
+            ),
+          );
+        }
+      }
+    }
+    return documents;
+  }
+
+  List<String> _splitPayload(String payload) {
+    const maxChunkBytes = 400 * 1024;
+    final chunks = <String>[];
+    var current = StringBuffer();
+    var currentBytes = 0;
+    for (final rune in payload.runes) {
+      final character = String.fromCharCode(rune);
+      final characterBytes = utf8.encode(character).length;
+      if (currentBytes + characterBytes > maxChunkBytes) {
+        chunks.add(current.toString());
+        current = StringBuffer();
+        currentBytes = 0;
+      }
+      current.write(character);
+      currentBytes += characterBytes;
+    }
+    if (currentBytes > 0) chunks.add(current.toString());
+    return chunks;
+  }
+
+  List<_MediaUpload> _collectMedia(
+    String uid,
+    String backupId,
+    Map<String, List<Map<String, dynamic>>> records,
+  ) {
+    final items = <_MediaUpload>[];
+    for (final record in records['materials']!) {
+      final localPath = record['filePath']?.toString() ?? '';
+      if (localPath.isEmpty) continue;
+      final fileName = record['fileName']?.toString().trim().isNotEmpty == true
+          ? record['fileName'].toString()
+          : path.basename(localPath);
+      items.add(
+        _MediaUpload(
+          kind: 'materials',
+          destination: record,
+          localPath: localPath,
+          fileName: fileName,
+          storagePath:
+              'users/$uid/files/$backupId/materials/'
+              '${_safeSegment(record['id'])}/${_safeSegment(fileName)}',
+        ),
+      );
+    }
+
+    for (final note in records['notes']!) {
+      final images = note['images'];
+      if (images is! List) continue;
+      final normalizedImages = <Map<String, dynamic>>[];
+      for (var index = 0; index < images.length; index++) {
+        final rawImage = images[index];
+        if (rawImage is! Map) {
+          throw const FormatException('A note image entry is invalid.');
+        }
+        final image = Map<String, dynamic>.from(rawImage);
+        normalizedImages.add(image);
+        final localPath = image['localPath']?.toString() ?? '';
+        if (localPath.isEmpty) continue;
+        final fileName = image['fileName']?.toString().trim().isNotEmpty == true
+            ? image['fileName'].toString()
+            : path.basename(localPath);
+        items.add(
+          _MediaUpload(
+            kind: 'notes',
+            destination: image,
+            localPath: localPath,
+            fileName: fileName,
+            storagePath:
+                'users/$uid/files/$backupId/notes/'
+                '${_safeSegment(note['id'])}/'
+                '${_safeSegment(image['id'] ?? index)}/'
+                '${_safeSegment(fileName)}',
+          ),
+        );
+      }
+      note['images'] = normalizedImages;
+    }
+    return items;
+  }
+
+  List<_MediaRestore> _collectRestoreMedia(
+    Map<String, List<Map<String, dynamic>>> snapshot,
+  ) {
+    final items = <_MediaRestore>[];
+    for (final record in snapshot['materials']!) {
+      final metadata = record['cloudFile'];
+      if (metadata is Map) {
+        items.add(
+          _MediaRestore(
+            kind: 'materials',
+            record: record,
+            metadata: Map<String, dynamic>.from(metadata),
+            fileName: metadata['fileName']?.toString() ?? 'attachment',
+          ),
+        );
+      }
+    }
+    for (final note in snapshot['notes']!) {
+      final images = note['images'];
+      if (images is! List) continue;
+      final normalizedImages = <Map<String, dynamic>>[];
+      for (final rawImage in images) {
+        if (rawImage is! Map) {
+          throw const FormatException('A note image entry is invalid.');
+        }
+        final image = Map<String, dynamic>.from(rawImage);
+        normalizedImages.add(image);
+        final metadata = image['cloudFile'];
+        if (metadata is Map) {
+          items.add(
+            _MediaRestore(
+              kind: 'notes',
+              record: image,
+              metadata: Map<String, dynamic>.from(metadata),
+              fileName: metadata['fileName']?.toString() ?? 'study_image.png',
+            ),
+          );
+        }
+      }
+      note['images'] = normalizedImages;
+    }
+    return items;
+  }
+
+  String _safeSegment(Object? value) {
+    final safe = value.toString().replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    return safe.isEmpty ? 'file' : safe;
+  }
+
+  String _contentType(String fileName) {
+    switch (path.extension(fileName).toLowerCase()) {
+      case '.pdf':
+        return 'application/pdf';
+      case '.png':
+        return 'image/png';
+      case '.jpg':
+      case '.jpeg':
+        return 'image/jpeg';
+      case '.gif':
+        return 'image/gif';
+      case '.webp':
+        return 'image/webp';
+      case '.bmp':
+        return 'image/bmp';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+}
+
+class _MediaUpload {
+  _MediaUpload({
+    required this.kind,
+    required this.destination,
+    required this.localPath,
+    required this.fileName,
+    required this.storagePath,
+  });
+
+  final String kind;
+  final Map<String, dynamic> destination;
+  final String localPath;
+  final String fileName;
+  final String storagePath;
+  int sizeBytes = 0;
+}
+
+class _BackupDocument {
+  const _BackupDocument({
+    required this.collection,
+    required this.id,
+    required this.data,
+  });
+
+  final String collection;
+  final String id;
+  final Map<String, dynamic> data;
+}
+
+class _MediaRestore {
+  const _MediaRestore({
+    required this.kind,
+    required this.record,
+    required this.metadata,
+    required this.fileName,
+  });
+
+  final String kind;
+  final Map<String, dynamic> record;
+  final Map<String, dynamic> metadata;
+  final String fileName;
+}

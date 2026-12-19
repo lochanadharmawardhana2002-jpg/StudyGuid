@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "456030351329",
+    "project_id": "studygrid-d9b81",
+    "storage_bucket": "studygrid-d9b81.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:456030351329:android:a092f31894e774dab66ca0",
+        "android_client_info": {
+          "package_name": "com.example.studygrid"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCxKYlxd3oTxLYiY4jVApYhlGwd6ZAA-lQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
