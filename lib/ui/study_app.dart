@@ -9,17 +9,17 @@ class StudyGridApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
+    final themeMode = context.select<AppState, ThemeMode>((s) => s.themeMode);
     final scheme = ColorScheme.fromSeed(
       seedColor: const Color(0xFF5266D8),
-      brightness: state.themeMode == ThemeMode.dark
+      brightness: themeMode == ThemeMode.dark
           ? Brightness.dark
           : Brightness.light,
     );
     return MaterialApp(
       title: 'StudyGrid',
       debugShowCheckedModeBanner: false,
-      themeMode: state.themeMode,
+      themeMode: themeMode,
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: scheme,
@@ -61,6 +61,7 @@ class StudyShell extends StatefulWidget {
 
 class _StudyShellState extends State<StudyShell> {
   int _selectedIndex = 0;
+  final _visited = <int>{0};
 
   static const _pages = [
     DashboardScreen(),
@@ -126,11 +127,20 @@ class _StudyShellState extends State<StudyShell> {
         ],
       ),
       body: SafeArea(
-        child: IndexedStack(index: _selectedIndex, children: _pages),
+        child: IndexedStack(
+          index: _selectedIndex,
+          children: [
+            for (var i = 0; i < _pages.length; i++)
+              _visited.contains(i) ? _pages[i] : const SizedBox.shrink(),
+          ],
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+        onDestinationSelected: (index) => setState(() {
+          _visited.add(index);
+          _selectedIndex = index;
+        }),
         destinations: List.generate(
           _titles.length,
           (index) => NavigationDestination(

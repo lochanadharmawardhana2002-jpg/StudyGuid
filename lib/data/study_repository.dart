@@ -13,8 +13,8 @@ class StudyRepository {
   static const kinds = ['courses', 'subjects', 'notes', 'materials', 'events'];
   late Database _database;
 
-  Future<void> initialize() async {
-    final directory = await getApplicationDocumentsDirectory();
+  Future<void> initialize({Directory? directory}) async {
+    directory ??= await getApplicationDocumentsDirectory();
     _database = await openDatabase(
       path.join(directory.path, 'studygrid.db'),
       version: 1,
@@ -41,6 +41,8 @@ class StudyRepository {
       },
     );
   }
+
+  Future<void> close() => _database.close();
 
   Future<List<Map<String, dynamic>>> readAll(String kind) async {
     final rows = await _database.query(
@@ -155,24 +157,30 @@ class StudyRepository {
     return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  Future<void> synchronize(String baseUrl) async {
+  static Uri syncEndpoint(String baseUrl, String kind, [String? id]) {
     final base = Uri.tryParse(baseUrl.trim());
     if (base == null ||
-        !base.hasAuthority ||
+        base.host.isEmpty ||
         (base.scheme != 'http' && base.scheme != 'https')) {
       throw const FormatException('Enter a valid http:// or https:// API URL.');
     }
+    final segments = base.pathSegments.toList();
+    while (segments.isNotEmpty && segments.last.isEmpty) {
+      segments.removeLast();
+    }
+    if (id == '.' || id == '..' || id == '') {
+      throw const FormatException('Invalid record ID.');
+    }
+    return base.replace(pathSegments: [...segments, kind, if (id != null) id]);
+  }
 
+  Future<void> synchronize(String baseUrl) async {
     final changes = await _database.query('outbox', orderBy: 'id ASC');
     for (final change in changes) {
       final kind = change['kind']! as String;
       final id = change['record_id']! as String;
       final method = change['method']! as String;
-      final uri = method == 'POST'
-          ? base.resolve('${base.path.endsWith('/') ? '' : '/'}$kind')
-          : base.resolve(
-              '${base.path.endsWith('/') ? '' : '/'}$kind/${Uri.encodeComponent(id)}',
-            );
+      final uri = syncEndpoint(baseUrl, kind, method == 'POST' ? null : id);
       final headers = {'Content-Type': 'application/json'};
       final body = await _prepareSyncPayload(
         kind,
@@ -207,7 +215,7 @@ class StudyRepository {
     }
 
     for (final kind in kinds) {
-      final uri = base.resolve('${base.path.endsWith('/') ? '' : '/'}$kind');
+      final uri = syncEndpoint(baseUrl, kind);
       final response = await http.get(uri).timeout(const Duration(seconds: 20));
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw http.ClientException(

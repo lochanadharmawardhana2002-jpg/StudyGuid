@@ -2,9 +2,13 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    match /users/{userId}/{allPaths=**} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+    match /users/{userId}/files/{backupId}/{kind}/{filePath=**} {
+      function owner() {
+        return request.auth != null && request.auth.uid == userId
+          && kind in ['materials', 'notes'];
+      }
+      allow get: if owner();
+      allow create: if owner() && (kind == 'materials' || request.resource.size <= 20 * 1024 * 1024);
     }
   }
 }

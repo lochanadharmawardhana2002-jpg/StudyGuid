@@ -172,6 +172,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> synchronize() async {
+    if (isSyncing) return;
     if (apiUrl.trim().isEmpty) {
       syncMessage = 'Add your API URL to connect a backend.';
       _notifyIfAlive();

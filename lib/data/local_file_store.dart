@@ -22,6 +22,29 @@ class LocalFileStore {
     return File(sourcePath).copy(destination.path);
   }
 
+  // Never follow paths supplied by a remote record outside this app's library.
+  Future<void> removeMaterialCopy(
+    String filePath,
+    Iterable<String> remainingPaths, {
+    Directory? documents,
+  }) async {
+    if (filePath.isEmpty || !path.isAbsolute(filePath)) return;
+    final root = documents ?? await getApplicationDocumentsDirectory();
+    final library = path.join(root.path, 'materials');
+    if (!path.equals(path.dirname(filePath), library) ||
+        !RegExp(r'^\d{16,}_').hasMatch(path.basename(filePath)) ||
+        remainingPaths.any((other) => path.equals(filePath, other))) {
+      return;
+    }
+    if (await FileSystemEntity.type(library, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        await FileSystemEntity.type(filePath, followLinks: false) !=
+            FileSystemEntityType.file) {
+      return;
+    }
+    await File(filePath).delete();
+  }
+
   Future<File> createMaterialDestination(String fileName) async {
     final documents = await getApplicationDocumentsDirectory();
     final materials = Directory(path.join(documents.path, 'materials'));

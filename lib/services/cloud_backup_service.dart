@@ -24,12 +24,15 @@ class CloudBackupService {
     FirebaseStorage? storage,
     LocalFileStore fileStore = const LocalFileStore(),
   }) : _firestore = firestore ?? FirebaseFirestore.instance,
-       _storage = storage ?? FirebaseStorage.instance,
+       _storageOverride = storage,
        _fileStore = fileStore;
 
+  static const maxAttachmentMiB = 20;
+  static const _attachmentBudget = maxAttachmentMiB * 1024 * 1024;
   static const _maxFirestoreDocumentBytes = 950 * 1024;
   final FirebaseFirestore _firestore;
-  final FirebaseStorage _storage;
+  final FirebaseStorage? _storageOverride;
+  FirebaseStorage get _storage => _storageOverride ?? FirebaseStorage.instance;
   final LocalFileStore _fileStore;
 
   Future<DateTime?> getLastBackupAt(String uid) async {
@@ -75,7 +78,8 @@ class CloudBackupService {
         .collection('backups')
         .doc();
     final records = _copySnapshot(snapshot);
-    final media = _collectMedia(uid, backup.id, records);
+    final media = _collectMedia(records);
+    var remaining = _attachmentBudget;
     for (final item in media) {
       final file = File(item.localPath);
       if (!await file.exists()) {
@@ -85,11 +89,27 @@ class CloudBackupService {
         );
       }
       item.sizeBytes = await file.length();
+      remaining -= item.sizeBytes;
+      if (remaining < 0) {
+        throw StateError(
+          'Attachments exceed $maxAttachmentMiB MiB in total. '
+          'No backup was uploaded. Your files are still on this device.',
+        );
+      }
+    }
+    // Reuse the record chunk format so the entire backup uses Firestore.
+    for (final item in media) {
+      onProgress(0, 'Preparing ${item.fileName}…');
+      final bytes = await File(item.localPath).readAsBytes();
+      if (bytes.length != item.sizeBytes) {
+        throw StateError(
+          'A file changed while preparing the backup. Try again.',
+        );
+      }
       item.destination['cloudFile'] = {
-        'storagePath': item.storagePath,
+        'dataBase64': base64Encode(bytes),
         'fileName': item.fileName,
         'sizeBytes': item.sizeBytes,
-        'contentType': _contentType(item.fileName),
       };
       if (item.kind == 'materials') {
         item.destination['filePath'] = '';
@@ -102,13 +122,10 @@ class CloudBackupService {
       0,
       (recordTotal, items) => recordTotal + items.length,
     );
-    final totalSteps = media.length + documents.length + 2;
+    final totalSteps = documents.length + 2;
     var completedSteps = 0;
-    void report(String message, [double fraction = 0]) {
-      onProgress(
-        ((completedSteps + fraction) / totalSteps).clamp(0, 1).toDouble(),
-        message,
-      );
+    void report(String message) {
+      onProgress(completedSteps / totalSteps, message);
     }
 
     await backup.set({
@@ -121,25 +138,6 @@ class CloudBackupService {
     completedSteps++;
 
     try {
-      for (final item in media) {
-        final file = File(item.localPath);
-        final task = _storage
-            .ref(item.storagePath)
-            .putFile(
-              file,
-              SettableMetadata(contentType: _contentType(item.fileName)),
-            );
-        await for (final event in task.snapshotEvents) {
-          final fraction = event.totalBytes == 0
-              ? 0.0
-              : event.bytesTransferred / event.totalBytes;
-          report('Uploading ${item.fileName}…', fraction);
-        }
-        await task;
-        completedSteps++;
-        report('Uploaded ${item.fileName}.');
-      }
-
       for (final document in documents) {
         await backup
             .collection(document.collection)
@@ -185,13 +183,19 @@ class CloudBackupService {
         .doc(uid)
         .collection('backups')
         .doc(backupId);
-    final metadata = await backup.get();
+    const server = GetOptions(source: Source.server);
+    final metadata = await backup.get(server);
     if (!metadata.exists || metadata.data()?['status'] != 'complete') {
       throw StateError('This cloud backup is missing or incomplete.');
     }
 
-    final result = await backup.collection('records').get();
-    final chunks = await backup.collection('chunks').get();
+    final result = await backup.collection('records').get(server);
+    final chunks = await backup.collection('chunks').get(server);
+    final manifest = metadata.data()!;
+    if (manifest['recordCount'] != result.docs.length ||
+        manifest['documentCount'] != result.docs.length + chunks.docs.length) {
+      throw const FormatException('Incomplete backup. Local data was kept.');
+    }
     final chunksByRecordKey =
         <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
     for (final chunk in chunks.docs) {
@@ -214,7 +218,10 @@ class CloudBackupService {
       if (value['chunked'] == true) {
         final key = value['recordKey'];
         final count = value['chunkCount'];
-        if (key is! String || count is! int) {
+        if (key is! String ||
+            key != document.id ||
+            count is! int ||
+            count < 1) {
           throw FormatException('Backup record ${document.id} is invalid.');
         }
         final parts = chunksByRecordKey.remove(key) ?? [];
@@ -226,9 +233,9 @@ class CloudBackupService {
           throw FormatException('Backup record ${document.id} is incomplete.');
         }
         final payload = StringBuffer();
-        for (final part in parts) {
+        for (final (index, part) in parts.indexed) {
           final value = part.data()['payload'];
-          if (value is! String) {
+          if (value is! String || part.data()['index'] != index) {
             throw FormatException('Backup chunk ${part.id} is invalid.');
           }
           payload.write(value);
@@ -259,12 +266,19 @@ class CloudBackupService {
     }
 
     final media = _collectRestoreMedia(snapshot);
+    if (manifest['mediaCount'] != media.length) {
+      throw const FormatException(
+        'Missing attachment metadata. Local data was kept.',
+      );
+    }
     final totalSteps = media.length + result.docs.length + chunks.docs.length;
     var completedSteps = 0;
     for (final item in media) {
+      final encoded = item.metadata['dataBase64'];
       final storagePath = item.metadata['storagePath'];
-      if (storagePath is! String ||
-          !storagePath.startsWith('users/$uid/files/')) {
+      if (encoded is! String &&
+          (storagePath is! String ||
+              !storagePath.startsWith('users/$uid/files/$backupId/'))) {
         throw FormatException(
           'Backup media for ${item.fileName} has an invalid storage path.',
         );
@@ -272,17 +286,23 @@ class CloudBackupService {
       final destination = item.kind == 'materials'
           ? await _fileStore.createMaterialDestination(item.fileName)
           : await _fileStore.createImageDestination(item.fileName);
-      final task = _storage.ref(storagePath).writeToFile(destination);
-      await for (final event in task.snapshotEvents) {
-        final fraction = event.totalBytes == 0
-            ? 0.0
-            : event.bytesTransferred / event.totalBytes;
-        onProgress(
-          ((completedSteps + fraction) / totalSteps).clamp(0, 1).toDouble(),
-          'Downloading ${item.fileName}…',
-        );
+      if (encoded is String) {
+        final bytes = base64Decode(encoded);
+        if (bytes.length != item.metadata['sizeBytes']) {
+          throw const FormatException('Incomplete file in Firestore backup.');
+        }
+        await destination.writeAsBytes(bytes, flush: true);
+      } else {
+        // Only legacy backups with a bucket reference need Cloud Storage.
+        await _storage.ref(storagePath as String).writeToFile(destination);
       }
-      await task;
+      onProgress(
+        (completedSteps + 1) / totalSteps,
+        'Restoring ${item.fileName}…',
+      );
+      if (await destination.length() != item.metadata['sizeBytes']) {
+        throw const FormatException('An attachment download is incomplete.');
+      }
       if (item.kind == 'materials') {
         item.record['filePath'] = destination.path;
         item.record.remove('cloudFile');
@@ -383,26 +403,28 @@ class CloudBackupService {
   List<String> _splitPayload(String payload) {
     const maxChunkBytes = 400 * 1024;
     final chunks = <String>[];
-    var current = StringBuffer();
-    var currentBytes = 0;
-    for (final rune in payload.runes) {
-      final character = String.fromCharCode(rune);
-      final characterBytes = utf8.encode(character).length;
-      if (currentBytes + characterBytes > maxChunkBytes) {
-        chunks.add(current.toString());
-        current = StringBuffer();
-        currentBytes = 0;
+    // Slice UTF-8 at code point boundaries without allocating per character.
+    final bytes = utf8.encode(payload);
+    var start = 0;
+    while (start < bytes.length) {
+      var end = (start + maxChunkBytes).clamp(0, bytes.length);
+      while (end < bytes.length && (bytes[end] & 0xc0) == 0x80) {
+        end--;
       }
-      current.write(character);
-      currentBytes += characterBytes;
+      // The decoder strips a leading BOM, even when it is part of note text.
+      final leadingBom =
+          end - start >= 3 &&
+          bytes[start] == 0xef &&
+          bytes[start + 1] == 0xbb &&
+          bytes[start + 2] == 0xbf;
+      final text = utf8.decode(bytes.sublist(start, end));
+      chunks.add(leadingBom ? '\uFEFF$text' : text);
+      start = end;
     }
-    if (currentBytes > 0) chunks.add(current.toString());
     return chunks;
   }
 
   List<_MediaUpload> _collectMedia(
-    String uid,
-    String backupId,
     Map<String, List<Map<String, dynamic>>> records,
   ) {
     final items = <_MediaUpload>[];
@@ -418,9 +440,6 @@ class CloudBackupService {
           destination: record,
           localPath: localPath,
           fileName: fileName,
-          storagePath:
-              'users/$uid/files/$backupId/materials/'
-              '${_safeSegment(record['id'])}/${_safeSegment(fileName)}',
         ),
       );
     }
@@ -447,11 +466,6 @@ class CloudBackupService {
             destination: image,
             localPath: localPath,
             fileName: fileName,
-            storagePath:
-                'users/$uid/files/$backupId/notes/'
-                '${_safeSegment(note['id'])}/'
-                '${_safeSegment(image['id'] ?? index)}/'
-                '${_safeSegment(fileName)}',
           ),
         );
       }
@@ -503,31 +517,6 @@ class CloudBackupService {
     }
     return items;
   }
-
-  String _safeSegment(Object? value) {
-    final safe = value.toString().replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-    return safe.isEmpty ? 'file' : safe;
-  }
-
-  String _contentType(String fileName) {
-    switch (path.extension(fileName).toLowerCase()) {
-      case '.pdf':
-        return 'application/pdf';
-      case '.png':
-        return 'image/png';
-      case '.jpg':
-      case '.jpeg':
-        return 'image/jpeg';
-      case '.gif':
-        return 'image/gif';
-      case '.webp':
-        return 'image/webp';
-      case '.bmp':
-        return 'image/bmp';
-      default:
-        return 'application/octet-stream';
-    }
-  }
 }
 
 class _MediaUpload {
@@ -536,14 +525,12 @@ class _MediaUpload {
     required this.destination,
     required this.localPath,
     required this.fileName,
-    required this.storagePath,
   });
 
   final String kind;
   final Map<String, dynamic> destination;
   final String localPath;
   final String fileName;
-  final String storagePath;
   int sizeBytes = 0;
 }
 

@@ -1,18 +1,71 @@
-rules_version='2'
+rules_version = '2';
 
+// users/{uid} holds the last backup time. Each backup has a manifest,
+// immutable record documents and optional JSON chunks for large records.
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      // This rule allows anyone with your database reference to view, edit,
-      // and delete all data in your database. It is useful for getting
-      // started, but it is configured to expire after 30 days because it
-      // leaves your app open to attackers. At that time, all client
-      // requests to your database will be denied.
-      //
-      // Make sure to write security rules for your app before that time, or
-      // else all client requests to your database will be denied until you
-      // update your rules.
-      allow read, write: if request.time < timestamp.date(2027, 1, 17);
+    function owner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function validUser(d) {
+      return d.keys().hasOnly(['lastBackupAt']) && d.lastBackupAt is timestamp;
+    }
+
+    function validManifest(d) {
+      return d.keys().hasOnly(['createdAt', 'status', 'recordCount',
+                               'mediaCount', 'documentCount', 'completedAt'])
+        && d.createdAt is timestamp
+        && d.recordCount is int && d.recordCount >= 0
+        && d.mediaCount is int && d.mediaCount >= 0
+        && d.documentCount is int && d.documentCount >= d.recordCount
+        && ((d.status == 'complete' && d.completedAt is timestamp)
+          || (d.status in ['uploading', 'failed'] && !('completedAt' in d)));
+    }
+
+    function validRecord(d, id) {
+      return d.kind in ['courses', 'subjects', 'materials', 'notes', 'events']
+        && d.recordId is string && d.recordId.size() > 0 && d.recordId.size() <= 1500
+        && ((d.keys().hasOnly(['kind', 'recordId', 'data'])
+              && d.data is map && d.data.id == d.recordId)
+          || (d.keys().hasOnly(['kind', 'recordId', 'chunked', 'chunkCount', 'recordKey'])
+              && d.chunked == true && d.recordKey == id
+              && d.chunkCount is int && d.chunkCount > 0));
+    }
+
+    function validChunk(d) {
+      return d.keys().hasOnly(['recordKey', 'index', 'payload'])
+        && d.recordKey is string && d.recordKey.size() > 0 && d.recordKey.size() <= 1500
+        && d.index is int && d.index >= 0
+        && d.payload is string && d.payload.size() > 0 && d.payload.size() <= 409600;
+    }
+
+    match /users/{uid} {
+      allow get: if owner(uid);
+      allow create, update: if owner(uid) && validUser(request.resource.data);
+
+      match /backups/{backupId} {
+        function uploading() {
+          return get(/databases/$(database)/documents/users/$(uid)/backups/$(backupId)).data.status == 'uploading';
+        }
+
+        allow read: if owner(uid);
+        allow create: if owner(uid) && validManifest(request.resource.data)
+          && request.resource.data.status == 'uploading';
+        allow update: if owner(uid) && validManifest(request.resource.data)
+          && resource.data.status == 'uploading'
+          && request.resource.data.status in ['complete', 'failed']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'completedAt']);
+
+        match /records/{id} {
+          allow read: if owner(uid);
+          allow create: if owner(uid) && uploading() && validRecord(request.resource.data, id);
+        }
+        match /chunks/{id} {
+          allow read: if owner(uid);
+          allow create: if owner(uid) && uploading() && validChunk(request.resource.data);
+        }
+      }
     }
   }
 }

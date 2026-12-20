@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../services/auth_service.dart';
+import '../services/cloud_backup_service.dart';
 import '../state/app_state.dart';
 
 class CloudBackupAccountCard extends StatefulWidget {
@@ -76,8 +77,9 @@ class _CloudBackupAccountCardState extends State<CloudBackupAccountCard> {
               ),
               const SizedBox(height: 12),
               Text(
-                'Your device remains the primary workspace. Backup uploads a '
-                'copy; restore replaces the records currently on this device.',
+                'Each Firestore backup includes up to '
+                '${CloudBackupService.maxAttachmentMiB} MiB of files and images combined. '
+                'Restoring replaces the study records on this device.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 14),
@@ -175,9 +177,13 @@ class _CloudBackupAccountCardState extends State<CloudBackupAccountCard> {
             labelText: 'Password',
             prefixIcon: Icon(Icons.lock_outline),
           ),
-          validator: (value) => value == null || value.length < 6
-              ? 'Use at least 6 characters.'
-              : null,
+          validator: (value) {
+            if (value == null || value.isEmpty) return 'Enter your password.';
+            if (_creatingAccount && value.length < 6) {
+              return 'Use at least 6 characters.';
+            }
+            return null;
+          },
           onFieldSubmitted: (_) => _authenticate(state),
         ),
         const SizedBox(height: 12),
@@ -206,13 +212,17 @@ class _CloudBackupAccountCardState extends State<CloudBackupAccountCard> {
   );
 
   Future<void> _authenticate(AppState state) async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_authBusy || !_formKey.currentState!.validate()) return;
     setState(() => _authBusy = true);
     try {
       if (_creatingAccount) {
         await state.signUp(_email.text, _password.text);
       } else {
         await state.signIn(_email.text, _password.text);
+      }
+      if (mounted) {
+        _password.clear();
+        _creatingAccount = false;
       }
     } on FirebaseAuthException catch (error) {
       if (mounted) _showMessage(friendlyAuthErrorMessage(error));

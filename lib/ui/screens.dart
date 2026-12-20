@@ -1610,6 +1610,19 @@ class _MaterialCard extends StatelessWidget {
             )) {
               if (!context.mounted) return;
               await state.deleteRecord('materials', material['id'] as String);
+              try {
+                await const LocalFileStore().removeMaterialCopy(
+                  material['filePath']?.toString() ?? '',
+                  state.materials.map((m) => m['filePath']?.toString() ?? ''),
+                );
+              } catch (error) {
+                debugPrint('Material file cleanup failed: $error');
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Removed the entry, but could not remove its local copy.')),
+                  );
+                }
+              }
             }
           },
           itemBuilder: (_) => [

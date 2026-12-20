@@ -6,7 +6,9 @@ class NotificationsService {
 
   final _plugin = FlutterLocalNotificationsPlugin();
 
-  Future<void> initialize() async {
+  Future<void>? _initialization;
+
+  Future<void> _initialize() async {
     await _plugin.initialize(
       const InitializationSettings(
         android: AndroidInitializationSettings('@mipmap/ic_launcher'),
@@ -21,15 +23,25 @@ class NotificationsService {
     required String title,
     required String body,
   }) async {
+    try {
+      await (_initialization ??= _initialize());
+    } catch (_) {
+      _initialization = null;
+      rethrow;
+    }
     if (!enabled) {
       await _plugin.cancel(id);
       return;
     }
-    final android = _plugin.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
+    final android = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
     final androidPermission = await android?.requestNotificationsPermission();
-    final ios = _plugin.resolvePlatformSpecificImplementation<
-        IOSFlutterLocalNotificationsPlugin>();
+    final ios = _plugin
+        .resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin
+        >();
     final iosPermission = await ios?.requestPermissions(
       alert: true,
       badge: true,
